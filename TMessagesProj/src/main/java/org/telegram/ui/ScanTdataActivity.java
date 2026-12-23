@@ -1016,8 +1016,7 @@ public class ScanTdataActivity extends BaseFragment {
         }
 
         Bitmap avatar = fetchAccountAvatar(cm, dc.creds, user);
-        // Passive status check only — never auto-send /start messages to @SpamBot (prevents anti-spam account bans!)
-        AccountStatus status = user.restricted ? AccountStatus.SPAM : AccountStatus.CLEAN;
+        AccountStatus status = cancelled ? AccountStatus.UNKNOWN : checkAccountStatus(cm, user);
 
         CountryInfo country = resolveCountry(user.phone);
         String flag = country != null ? country.flag : "";
@@ -1028,7 +1027,7 @@ public class ScanTdataActivity extends BaseFragment {
     private AccountStatus checkAccountStatus(ConnectionsManager cm, TLRPC.User user) {
         TLRPC.TL_contacts_resolveUsername resolve = new TLRPC.TL_contacts_resolveUsername();
         resolve.username = "SpamBot";
-        SyncResult rRes = sendSync(cm, resolve, 3);
+        SyncResult rRes = sendSync(cm, resolve, 5);
         if (isFrozenError(rRes.err)) return AccountStatus.FROZEN;
         if (!(rRes.obj instanceof TLRPC.TL_contacts_resolvedPeer)) {
             return user.restricted ? AccountStatus.SPAM : AccountStatus.UNKNOWN;
@@ -1042,38 +1041,68 @@ public class ScanTdataActivity extends BaseFragment {
         botPeer.user_id = spamBot.id;
         botPeer.access_hash = spamBot.access_hash;
 
+        // Snapshot latest incoming message ID before sending /start so we only read the fresh reply
+        int prevTopInMsgId = 0;
+        TLRPC.TL_messages_getHistory preHist = new TLRPC.TL_messages_getHistory();
+        preHist.peer = botPeer;
+        preHist.limit = 1;
+        SyncResult preRes = sendSync(cm, preHist, 3);
+        if (isFrozenError(preRes.err)) return AccountStatus.FROZEN;
+        if (preRes.obj instanceof TLRPC.messages_Messages) {
+            TLRPC.messages_Messages mm = (TLRPC.messages_Messages) preRes.obj;
+            if (mm.messages != null) {
+                for (TLRPC.Message m : mm.messages) {
+                    if (m != null && m.id > prevTopInMsgId) {
+                        prevTopInMsgId = m.id;
+                    }
+                }
+            }
+        }
+
+        // Send "/start" to @SpamBot
         TLRPC.TL_messages_sendMessage send = new TLRPC.TL_messages_sendMessage();
         send.peer = botPeer;
         send.message = "/start";
         send.random_id = Utilities.random.nextLong();
-        SyncResult sRes = sendSync(cm, send, 3);
+        SyncResult sRes = sendSync(cm, send, 5);
         if (isFrozenError(sRes.err)) return AccountStatus.FROZEN;
         if (sRes.err != null && sRes.err.text != null && sRes.err.text.toUpperCase(Locale.US).contains("PEER_FLOOD")) {
             return AccountStatus.SPAM;
         }
 
-        for (int attempt = 0; attempt < 2; attempt++) {
+        // Poll for fresh @SpamBot reply (3 tries: 650ms, 850ms, 1100ms)
+        int[] delays = new int[]{650, 850, 1100};
+        String fallbackReply = null;
+        for (int delay : delays) {
             if (cancelled) return AccountStatus.UNKNOWN;
             try {
-                Thread.sleep(attempt == 0 ? 550 : 650);
+                Thread.sleep(delay);
             } catch (InterruptedException ignored) {
                 return AccountStatus.UNKNOWN;
             }
             TLRPC.TL_messages_getHistory hist = new TLRPC.TL_messages_getHistory();
             hist.peer = botPeer;
-            hist.limit = 2;
-            SyncResult hRes = sendSync(cm, hist, 2);
+            hist.limit = 3;
+            SyncResult hRes = sendSync(cm, hist, 4);
             if (isFrozenError(hRes.err)) return AccountStatus.FROZEN;
             if (hRes.obj instanceof TLRPC.messages_Messages) {
                 TLRPC.messages_Messages mm = (TLRPC.messages_Messages) hRes.obj;
                 if (mm.messages != null) {
                     for (TLRPC.Message msg : mm.messages) {
                         if (msg != null && !msg.out && msg.message != null && !msg.message.isEmpty()) {
-                            return classifySpambotReply(msg.message);
+                            if (msg.id > prevTopInMsgId) {
+                                return classifySpambotReply(msg.message);
+                            }
+                            if (fallbackReply == null) {
+                                fallbackReply = msg.message;
+                            }
                         }
                     }
                 }
             }
+        }
+        if (fallbackReply != null) {
+            return classifySpambotReply(fallbackReply);
         }
         return user.restricted ? AccountStatus.SPAM : AccountStatus.UNKNOWN;
     }
