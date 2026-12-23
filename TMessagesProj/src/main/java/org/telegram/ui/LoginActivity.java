@@ -10853,13 +10853,46 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         return -1;
     }
 
+    private int findSlotByUserId(long userId) {
+        if (userId == 0) {
+            return -1;
+        }
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            UserConfig cfg = UserConfig.getInstance(a);
+            if (cfg.isClientActivated() && cfg.getClientUserId() == userId) {
+                return a;
+            }
+        }
+        return -1;
+    }
+
+    private long getSavedTdataAuthKeyId(Context ctx, int slot) {
+        if (ctx == null) return 0;
+        return ctx.getSharedPreferences("tdata_meta", Context.MODE_PRIVATE).getLong("auth_key_id_" + slot, 0);
+    }
+
+    private void saveTdataAuthKeyId(Context ctx, int slot, long authKeyId) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences("tdata_meta", Context.MODE_PRIVATE).edit().putLong("auth_key_id_" + slot, authKeyId).apply();
+    }
+
+    private void switchToExistingAccount(int existingSlot, String message) {
+        UserConfig.selectedAccount = existingSlot;
+        SharedConfig.saveConfig();
+        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.mainUserInfoChanged);
+        if (getParentActivity() != null && message != null) {
+            android.widget.Toast.makeText(getParentActivity(), message, android.widget.Toast.LENGTH_SHORT).show();
+        }
+        currentAccount = existingSlot;
+        if (getParentActivity() instanceof LaunchActivity) {
+            ((LaunchActivity) getParentActivity()).switchToAccount(existingSlot, true);
+        } else {
+            needFinishActivity(false, false, 0);
+        }
+    }
+
     private void loginWithTdataFolder(Uri treeUri) {
         if (treeUri == null || getParentActivity() == null) {
-            return;
-        }
-        final int targetSlot = resolveInactiveTdataSlot();
-        if (targetSlot < 0) {
-            needShowAlert("Account Limit Reached", "All account slots are already logged in. Log out of one account first.");
             return;
         }
         try {
@@ -10873,7 +10906,85 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         final java.util.concurrent.atomic.AtomicBoolean completed = new java.util.concurrent.atomic.AtomicBoolean(false);
         Thread worker = new Thread(() -> {
             try {
+                // Step 1: Decrypt offline first so we can check for duplicates BEFORE touching any active slot
                 final TdataImporter.TdataCredentials creds = TdataImporter.readFromTreeUri(ctx, treeUri, "");
+                final int existingSlot = findSlotByUserId(creds.userId);
+                if (existingSlot >= 0) {
+                    final long prevKeyId = getSavedTdataAuthKeyId(ctx, existingSlot);
+                    if (prevKeyId == creds.authKeyId) {
+                        // Exact same session already logged in — do NOT duplicate or touch tgnet/server!
+                        AndroidUtilities.runOnUIThread(() -> {
+                            if (!completed.compareAndSet(false, true)) return;
+                            needHideProgress(false);
+                            switchToExistingAccount(existingSlot, "Account already logged in — kept existing session");
+                        });
+                        return;
+                    }
+                    // Different tdata session for the SAME account: verify it on a free temp slot if available,
+                    // then replace local credentials on existingSlot WITHOUT killing the old session on Telegram's server
+                    final int verifySlot = resolveInactiveTdataSlot();
+                    if (verifySlot < 0) {
+                        AndroidUtilities.runOnUIThread(() -> {
+                            if (!completed.compareAndSet(false, true)) return;
+                            needHideProgress(false);
+                            replaceExistingAccountKey(ctx, existingSlot, creds, null);
+                        });
+                        return;
+                    }
+                    final ConnectionsManager vcm = ConnectionsManager.getInstance(verifySlot);
+                    vcm.native_setAuthKey(verifySlot, creds.dcId, creds.authKey, creds.authKeyId, creds.userId);
+                    TLRPC.TL_users_getUsers req = new TLRPC.TL_users_getUsers();
+                    req.id.add(new TLRPC.TL_inputUserSelf());
+                    final int reqId = vcm.sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+                        if (!completed.compareAndSet(false, true)) return;
+                        needHideProgress(false);
+                        if (error != null) {
+                            needShowAlert("TData Login Failed", error.text);
+                            return;
+                        }
+                        TLRPC.User user = null;
+                        if (response instanceof org.telegram.tgnet.Vector) {
+                            org.telegram.tgnet.Vector<?> vec = (org.telegram.tgnet.Vector<?>) response;
+                            if (!vec.objects.isEmpty() && vec.objects.get(0) instanceof TLRPC.User) {
+                                user = (TLRPC.User) vec.objects.get(0);
+                            }
+                        }
+                        if (user != null) {
+                            // Clear temp verify slot locally (does NOT call logOut on server)
+                            new Thread(() -> {
+                                try {
+                                    if (!UserConfig.getInstance(verifySlot).isClientActivated()) {
+                                        ConnectionsManager.getInstance(verifySlot).cleanup(true);
+                                    }
+                                } catch (Exception ignored) {}
+                            }, "tdata-verify-clean").start();
+                            replaceExistingAccountKey(ctx, existingSlot, creds, user);
+                        } else {
+                            needShowAlert("TData Login Failed", "Unexpected empty profile response from Telegram.");
+                        }
+                    }), ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagWithoutLogin);
+
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (completed.compareAndSet(false, true)) {
+                            vcm.cancelRequest(reqId, true);
+                            needHideProgress(false);
+                            needShowAlert("TData Login Timeout", "Could not reach Telegram servers. Check your connection and try again.");
+                        }
+                    }, 15000);
+                    return;
+                }
+
+                // Step 2: Brand-new account — use an inactive slot
+                final int targetSlot = resolveInactiveTdataSlot();
+                if (targetSlot < 0) {
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (!completed.compareAndSet(false, true)) return;
+                        needHideProgress(false);
+                        needShowAlert("Account Limit Reached", "All account slots are already logged in. Log out of one account first.");
+                    });
+                    return;
+                }
+
                 final ConnectionsManager cm = ConnectionsManager.getInstance(targetSlot);
                 cm.native_setAuthKey(targetSlot, creds.dcId, creds.authKey, creds.authKeyId, creds.userId);
                 TLRPC.TL_users_getUsers req = new TLRPC.TL_users_getUsers();
@@ -10919,13 +11030,46 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         worker.start();
     }
 
+    private void replaceExistingAccountKey(Context ctx, int existingSlot, TdataImporter.TdataCredentials creds, TLRPC.User user) {
+        // Replaces local session key on existingSlot ONLY — NEVER calls auth.logOut or kills the old session on server!
+        ConnectionsManager cm = ConnectionsManager.getInstance(existingSlot);
+        cm.native_setAuthKey(existingSlot, creds.dcId, creds.authKey, creds.authKeyId, creds.userId);
+        saveTdataAuthKeyId(ctx, existingSlot, creds.authKeyId);
+        if (user != null) {
+            UserConfig.getInstance(existingSlot).setCurrentUser(user);
+            UserConfig.getInstance(existingSlot).saveConfig(true);
+            MessagesController.getInstance(existingSlot).putUser(user, false);
+        }
+        cm.resumeNetwork(false);
+        cm.updateDcSettings();
+        MessagesController.getInstance(existingSlot).loadDialogs(0, 0, 100, false);
+        MessagesController.getInstance(existingSlot).getDifference();
+        switchToExistingAccount(existingSlot, "Replaced local session with new TData");
+    }
+
     private void loginWithScannedAccount(int targetSlot, TdataImporter.TdataCredentials creds, TLRPC.User user) {
-        if (creds == null || user == null || targetSlot < 0 || targetSlot >= UserConfig.MAX_ACCOUNT_COUNT) {
+        if (creds == null || user == null) {
+            return;
+        }
+        Context ctx = getParentActivity() != null ? getParentActivity().getApplicationContext() : null;
+        // Deduplicate: if this account is already logged in on another slot, update/switch instead of duplicating!
+        int existingSlot = findSlotByUserId(user.id);
+        if (existingSlot >= 0) {
+            long prevKeyId = getSavedTdataAuthKeyId(ctx, existingSlot);
+            if (prevKeyId == creds.authKeyId) {
+                switchToExistingAccount(existingSlot, "Account already logged in — kept existing session");
+            } else {
+                replaceExistingAccountKey(ctx, existingSlot, creds, user);
+            }
+            return;
+        }
+        if (targetSlot < 0 || targetSlot >= UserConfig.MAX_ACCOUNT_COUNT) {
             return;
         }
         currentAccount = targetSlot;
         ConnectionsManager cm = ConnectionsManager.getInstance(targetSlot);
         cm.native_setAuthKey(targetSlot, creds.dcId, creds.authKey, creds.authKeyId, creds.userId);
+        saveTdataAuthKeyId(ctx, targetSlot, creds.authKeyId);
         TLRPC.TL_auth_authorization auth = new TLRPC.TL_auth_authorization();
         auth.user = user;
         onAuthSuccess(auth);

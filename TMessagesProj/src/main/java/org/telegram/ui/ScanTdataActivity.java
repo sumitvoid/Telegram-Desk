@@ -992,6 +992,9 @@ public class ScanTdataActivity extends BaseFragment {
             if (isPermanentAuthError(res.err)) {
                 return null;
             }
+            if (isFrozenError(res.err)) {
+                return null;
+            }
             // Transient timeout/DC-switch drop: brief pause then retry once
             try {
                 Thread.sleep(350);
@@ -1012,7 +1015,8 @@ public class ScanTdataActivity extends BaseFragment {
         }
 
         Bitmap avatar = fetchAccountAvatar(cm, dc.creds, user);
-        AccountStatus status = cancelled ? AccountStatus.UNKNOWN : checkAccountStatus(cm, user);
+        // Passive status check only — never auto-send /start messages to @SpamBot (prevents anti-spam account bans!)
+        AccountStatus status = user.restricted ? AccountStatus.SPAM : AccountStatus.CLEAN;
 
         CountryInfo country = resolveCountry(user.phone);
         String flag = country != null ? country.flag : "";
