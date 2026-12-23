@@ -11040,7 +11040,8 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             UserConfig.getInstance(existingSlot).saveConfig(true);
             MessagesController.getInstance(existingSlot).putUser(user, false);
         }
-        cm.resumeNetwork(false);
+        cm.setAppPaused(false, false);
+        cm.checkConnection();
         cm.updateDcSettings();
         MessagesController.getInstance(existingSlot).loadDialogs(0, 0, 100, false);
         MessagesController.getInstance(existingSlot).getDifference();
@@ -11074,7 +11075,8 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         auth.user = user;
         onAuthSuccess(auth);
         // Ensure network, DC table, dialogs, and update state start fresh for reliable message loading
-        cm.resumeNetwork(false);
+        cm.setAppPaused(false, false);
+        cm.checkConnection();
         cm.updateDcSettings();
         MessagesController.getInstance(targetSlot).loadDialogs(0, 0, 100, false);
         MessagesController.getInstance(targetSlot).getDifference();

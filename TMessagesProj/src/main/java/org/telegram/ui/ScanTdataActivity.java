@@ -980,7 +980,8 @@ public class ScanTdataActivity extends BaseFragment {
         for (int attempt = 0; attempt < 2; attempt++) {
             if (cancelled) return null;
             cm.native_setAuthKey(currentAccount, dc.creds.dcId, dc.creds.authKey, dc.creds.authKeyId, dc.creds.userId);
-            cm.resumeNetwork(false);
+            cm.setAppPaused(false, false);
+            cm.checkConnection();
 
             TLRPC.TL_users_getUsers req = new TLRPC.TL_users_getUsers();
             req.id.add(new TLRPC.TL_inputUserSelf());
