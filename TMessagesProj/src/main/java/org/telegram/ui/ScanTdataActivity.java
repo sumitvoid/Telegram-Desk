@@ -47,6 +47,7 @@ import org.telegram.messenger.FileLog;
 import org.telegram.messenger.ImageLoader;
 import org.telegram.messenger.R;
 import org.telegram.messenger.TdataImporter;
+import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.ConnectionsManager;
@@ -194,7 +195,9 @@ public class ScanTdataActivity extends BaseFragment {
     private File tempArchiveFile;
     private ExecutorService workerExecutor;
 
-    public ScanTdataActivity(Uri archiveUri, String archiveName, OnAccountSelectedListener listener) {
+    public ScanTdataActivity(int targetAccountSlot, Uri archiveUri, String archiveName, OnAccountSelectedListener listener) {
+        super();
+        this.currentAccount = targetAccountSlot;
         this.archiveUri = archiveUri;
         this.archiveName = archiveName;
         this.listener = listener;
@@ -643,6 +646,9 @@ public class ScanTdataActivity extends BaseFragment {
         int leftGroups = 0;
         int errors = 0;
 
+        if (UserConfig.getInstance(currentAccount).isClientActivated()) {
+            return new int[]{0, 0, 1};
+        }
         ConnectionsManager cm = ConnectionsManager.getInstance(currentAccount);
         cm.native_setAuthKey(currentAccount, creds.dcId, creds.authKey, creds.authKeyId, creds.userId);
 
@@ -954,13 +960,46 @@ public class ScanTdataActivity extends BaseFragment {
         });
     }
 
-    private ScannedAccount verifySingleAccount(ConnectionsManager cm, DecryptedCandidate dc) {
-        cm.native_setAuthKey(currentAccount, dc.creds.dcId, dc.creds.authKey, dc.creds.authKeyId, dc.creds.userId);
+    private static boolean isPermanentAuthError(TLRPC.TL_error err) {
+        if (err == null || err.text == null) return false;
+        String t = err.text.toUpperCase(Locale.US);
+        return t.contains("AUTH_KEY_UNREGISTERED")
+                || t.contains("AUTH_KEY_DUPLICATED")
+                || t.contains("SESSION_REVOKED")
+                || t.contains("SESSION_EXPIRED")
+                || t.contains("USER_DEACTIVATED");
+    }
 
-        TLRPC.TL_users_getUsers req = new TLRPC.TL_users_getUsers();
-        req.id.add(new TLRPC.TL_inputUserSelf());
-        SyncResult res = sendSync(cm, req, 5);
-        if (cancelled || !(res.obj instanceof org.telegram.tgnet.Vector)) {
+    private ScannedAccount verifySingleAccount(ConnectionsManager cm, DecryptedCandidate dc) {
+        // Safety guard: never overwrite an already logged-in account slot during scanning
+        if (UserConfig.getInstance(currentAccount).isClientActivated()) {
+            return null;
+        }
+
+        SyncResult res = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (cancelled) return null;
+            cm.native_setAuthKey(currentAccount, dc.creds.dcId, dc.creds.authKey, dc.creds.authKeyId, dc.creds.userId);
+            cm.resumeNetwork(false);
+
+            TLRPC.TL_users_getUsers req = new TLRPC.TL_users_getUsers();
+            req.id.add(new TLRPC.TL_inputUserSelf());
+            res = sendSync(cm, req, 12);
+
+            if (res.obj instanceof org.telegram.tgnet.Vector) {
+                break;
+            }
+            if (isPermanentAuthError(res.err)) {
+                return null;
+            }
+            // Transient timeout/DC-switch drop: brief pause then retry once
+            try {
+                Thread.sleep(350);
+            } catch (InterruptedException ignored) {
+                return null;
+            }
+        }
+        if (cancelled || res == null || !(res.obj instanceof org.telegram.tgnet.Vector)) {
             return null;
         }
         org.telegram.tgnet.Vector<?> vec = (org.telegram.tgnet.Vector<?>) res.obj;
@@ -972,7 +1011,6 @@ public class ScanTdataActivity extends BaseFragment {
             return null;
         }
 
-        // Kick off avatar fetch and SpamBot resolve concurrently via async sendRequest (ZERO globalQueue blocking!)
         Bitmap avatar = fetchAccountAvatar(cm, dc.creds, user);
         AccountStatus status = cancelled ? AccountStatus.UNKNOWN : checkAccountStatus(cm, user);
 
@@ -1147,7 +1185,8 @@ public class ScanTdataActivity extends BaseFragment {
                 if (path == null || path.isEmpty()) continue;
                 String norm = normalizePath(path);
                 if (!shouldKeepTdataFile(norm)) continue;
-                if (ArchiveEntry.size(entry) > MAX_ENTRY_BYTES) continue;
+                long entrySize = ArchiveEntry.size(entry);
+                if (entrySize > MAX_ENTRY_BYTES) continue;
 
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 long total = 0;
@@ -1292,11 +1331,13 @@ public class ScanTdataActivity extends BaseFragment {
         if (exec != null) exec.shutdownNow();
         deleteTempArchive();
         // NEVER call native cleanup synchronously on the UI thread!
-        if (!loggedIn) {
+        if (!loggedIn && !UserConfig.getInstance(currentAccount).isClientActivated()) {
             final int account = currentAccount;
             Thread cleanupThread = new Thread(() -> {
                 try {
-                    ConnectionsManager.getInstance(account).cleanup(true);
+                    if (!UserConfig.getInstance(account).isClientActivated()) {
+                        ConnectionsManager.getInstance(account).cleanup(true);
+                    }
                 } catch (Exception ignored) {
                 }
             }, "tdata-cleanup");

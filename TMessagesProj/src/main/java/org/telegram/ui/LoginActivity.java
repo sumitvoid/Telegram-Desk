@@ -1214,6 +1214,11 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             return;
         }
         if (requestCode == REQ_CODE_SCAN_TDATA_FILE && resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+            int targetSlot = resolveInactiveTdataSlot();
+            if (targetSlot < 0) {
+                needShowAlert("Account Limit Reached", "All account slots are already logged in. Log out of one account before scanning another.");
+                return;
+            }
             Uri fileUri = data.getData();
             try {
                 if (getParentActivity() != null) {
@@ -1223,7 +1228,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                 }
             } catch (Exception ignored) {
             }
-            presentFragment(new ScanTdataActivity(fileUri, null, (creds, user) -> loginWithScannedAccount(creds, user)));
+            presentFragment(new ScanTdataActivity(targetSlot, fileUri, null, (creds, user) -> loginWithScannedAccount(targetSlot, creds, user)));
             return;
         }
         LoginActivityRegisterView registerView = (LoginActivityRegisterView) views[VIEW_REGISTER];
@@ -10836,8 +10841,25 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         }
     }
 
+    private int resolveInactiveTdataSlot() {
+        if (!UserConfig.getInstance(currentAccount).isClientActivated()) {
+            return currentAccount;
+        }
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            if (!UserConfig.getInstance(a).isClientActivated()) {
+                return a;
+            }
+        }
+        return -1;
+    }
+
     private void loginWithTdataFolder(Uri treeUri) {
         if (treeUri == null || getParentActivity() == null) {
+            return;
+        }
+        final int targetSlot = resolveInactiveTdataSlot();
+        if (targetSlot < 0) {
+            needShowAlert("Account Limit Reached", "All account slots are already logged in. Log out of one account first.");
             return;
         }
         try {
@@ -10852,8 +10874,8 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         Thread worker = new Thread(() -> {
             try {
                 final TdataImporter.TdataCredentials creds = TdataImporter.readFromTreeUri(ctx, treeUri, "");
-                final ConnectionsManager cm = ConnectionsManager.getInstance(currentAccount);
-                cm.native_setAuthKey(currentAccount, creds.dcId, creds.authKey, creds.authKeyId, creds.userId);
+                final ConnectionsManager cm = ConnectionsManager.getInstance(targetSlot);
+                cm.native_setAuthKey(targetSlot, creds.dcId, creds.authKey, creds.authKeyId, creds.userId);
                 TLRPC.TL_users_getUsers req = new TLRPC.TL_users_getUsers();
                 req.id.add(new TLRPC.TL_inputUserSelf());
                 final int reqId = cm.sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
@@ -10869,9 +10891,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                         org.telegram.tgnet.Vector<?> vec = (org.telegram.tgnet.Vector<?>) response;
                         if (!vec.objects.isEmpty() && vec.objects.get(0) instanceof TLRPC.User) {
                             TLRPC.User user = (TLRPC.User) vec.objects.get(0);
-                            TLRPC.TL_auth_authorization auth = new TLRPC.TL_auth_authorization();
-                            auth.user = user;
-                            onAuthSuccess(auth);
+                            loginWithScannedAccount(targetSlot, creds, user);
                             return;
                         }
                     }
@@ -10884,7 +10904,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                         needHideProgress(false);
                         needShowAlert("TData Login Timeout", "Could not reach Telegram servers. Check your connection and try again.");
                     }
-                }, 12000);
+                }, 15000);
             } catch (Exception e) {
                 AndroidUtilities.runOnUIThread(() -> {
                     if (!completed.compareAndSet(false, true)) {
@@ -10899,15 +10919,20 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         worker.start();
     }
 
-    private void loginWithScannedAccount(TdataImporter.TdataCredentials creds, TLRPC.User user) {
-        if (creds == null || user == null) {
+    private void loginWithScannedAccount(int targetSlot, TdataImporter.TdataCredentials creds, TLRPC.User user) {
+        if (creds == null || user == null || targetSlot < 0 || targetSlot >= UserConfig.MAX_ACCOUNT_COUNT) {
             return;
         }
-        ConnectionsManager.getInstance(currentAccount).native_setAuthKey(
-                currentAccount, creds.dcId, creds.authKey, creds.authKeyId, creds.userId
-        );
+        currentAccount = targetSlot;
+        ConnectionsManager cm = ConnectionsManager.getInstance(targetSlot);
+        cm.native_setAuthKey(targetSlot, creds.dcId, creds.authKey, creds.authKeyId, creds.userId);
         TLRPC.TL_auth_authorization auth = new TLRPC.TL_auth_authorization();
         auth.user = user;
         onAuthSuccess(auth);
+        // Ensure network, DC table, dialogs, and update state start fresh for reliable message loading
+        cm.resumeNetwork(false);
+        cm.updateDcSettings();
+        MessagesController.getInstance(targetSlot).loadDialogs(0, 0, 100, false);
+        MessagesController.getInstance(targetSlot).getDifference();
     }
 }

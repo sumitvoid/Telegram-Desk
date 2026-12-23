@@ -2096,22 +2096,67 @@ void ConnectionsManager::setUserPremium(bool premium) {
 
 void ConnectionsManager::setAuthKey(int32_t datacenterId, ByteArray *authKey, int64_t authKeyId, int64_t userId) {
     scheduleTask([&, datacenterId, authKey, authKeyId, userId] {
-        Datacenter *datacenter = getDatacenterWithId((uint32_t) datacenterId);
-        if (datacenter == nullptr) {
+        Datacenter *targetDc = getDatacenterWithId((uint32_t) datacenterId);
+        if (targetDc == nullptr) {
             delete authKey;
             return;
         }
-        datacenter->clearAuthKey(HandshakeTypeAll);
-        datacenter->authKeyPerm = authKey;
-        datacenter->authKeyPermId = authKeyId;
-        datacenter->authorized = true;
+        // Cancel all stale pending/running requests from any previous session on this slot
+        for (auto iter = requestsQueue.begin(); iter != requestsQueue.end();) {
+            Request *request = iter->get();
+            if (request->onCompleteRequestCallback != nullptr) {
+                auto error = new TL_error();
+                error->code = -1000;
+                error->text = "";
+                int32_t dcId = request->datacenterId != DEFAULT_DATACENTER_ID ? request->datacenterId : currentDatacenterId;
+                request->onComplete(nullptr, error, 0, 0, request->messageId, dcId);
+                delete error;
+            }
+            iter = requestsQueue.erase(iter);
+        }
+        for (auto iter = runningRequests.begin(); iter != runningRequests.end();) {
+            Request *request = iter->get();
+            if (request->onCompleteRequestCallback != nullptr) {
+                auto error = new TL_error();
+                error->code = -1000;
+                error->text = "";
+                int32_t dcId = request->datacenterId != DEFAULT_DATACENTER_ID ? request->datacenterId : currentDatacenterId;
+                request->onComplete(nullptr, error, 0, 0, request->messageId, dcId);
+                delete error;
+            }
+            if (engineMode) {
+                engineCancelRequest(request);
+            }
+            iter = runningRequests.erase(iter);
+        }
+        quickAckIdToRequestIds.clear();
+        sessionsToDestroy.clear();
+
+        // Clear auth keys & sessions across ALL datacenters so no stale cross-DC keys remain
+        for (auto & entry : datacenters) {
+            entry.second->clearAuthKey(HandshakeTypeAll);
+            entry.second->recreateSessions(HandshakeTypeAll);
+            entry.second->authorized = false;
+        }
+        if (engineMode) {
+            engineDestroySessions(-1);
+            engine->temporaryKeys.clear();
+            engineSaveTemporaryKeys();
+        }
+
+        // Install the new account's permanent auth key on its main DC
+        targetDc->authKeyPerm = authKey;
+        targetDc->authKeyPermId = authKeyId;
+        targetDc->authorized = true;
         currentDatacenterId = (uint32_t) datacenterId;
         movingToDatacenterId = DEFAULT_DATACENTER_ID;
         currentUserId = userId;
+        currentUserPremium = false;
+        registeredForInternalPush = false;
         saveConfig();
-        datacenter->recreateSessions(HandshakeTypeAll);
-        if (!datacenter->isCdnDatacenter && PFS_ENABLED) {
-            datacenter->beginHandshake(HandshakeTypeAll, false);
+        targetDc->recreateSessions(HandshakeTypeAll);
+        if (!targetDc->isCdnDatacenter && PFS_ENABLED) {
+            targetDc->beginHandshake(HandshakeTypeAll, false);
         }
     });
 }
